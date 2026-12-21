@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ultrasonic radar</title>
+<style>
+body{margin:0;padding:10px;background:#061a24;color:#d8f3ff;font:15px system-ui,sans-serif;max-width:640px;margin-inline:auto}
+canvas{width:100%;display:block;margin:8px 0}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+button,select{flex:1;padding:12px 6px;background:#0e3447;color:inherit;border:1px solid #3a7f9c;border-radius:6px;font:inherit}
+#read{font-size:28px;font-variant-numeric:tabular-nums;margin-top:10px}
+#msg{color:#ffd27a;min-height:1.3em;margin:6px 0}
+</style></head><body>
+<div class="row"><button id="con">Connect Arduino</button><button id="demo">Demo</button>
+<select id="range" aria-label="Range"><option>50</option><option selected>100</option><option>200</option><option>400</option></select></div>
+<div id="msg">Close ArduinoDroid, plug in the Uno, then tap Connect.</div>
+<div id="read">Waiting for data</div>
+<canvas id="radar" width="640" height="340"></canvas>
+<div>Distance over time (cm)</div>
+<canvas id="graph" width="640" height="160"></canvas>
+<div class="row"><button data-c="S">Start</button><button data-c="P">Pause</button><button data-c="L">Left</button><button data-c="C">Center</button><button data-c="R">Right</button></div>
+<script>
+const $=id=>document.getElementById(id),R=$('radar').getContext('2d'),G=$('graph').getContext('2d');
+let dev,buf='',angle=90,hits={},hist=[],timer;
+const max=()=>+$('range').value, say=t=>$('msg').textContent=t;
+
+function handle(line){
+  const m=line.match(/Angle:\s*(\d+).*Distance:\s*(\d+|Clear)/);
+  if(!m)return;
+  angle=+m[1];
+  const d=m[2]==='Clear'?400:+m[2];
+  if(d<400)hits[angle]={d,t:Date.now()};else delete hits[angle];
+  hist.push(d);if(hist.length>100)hist.shift();
+  $('read').textContent=angle+'°  '+(d<400?d+' cm':'clear')+(d<=25?'  OBJECT!':'');
+  $('read').style.color=d<=25?'#ff7a6b':'';
+}
+
+function pt(a,r){const x=a*Math.PI/180;return[320+Math.cos(x)*r,325-Math.sin(x)*r]}
+function line(c,a,b,col,w){c.strokeStyle=col;c.lineWidth=w;c.beginPath();c.moveTo(...a);c.lineTo(...b);c.stroke()}
+
+function draw(){
+  R.clearRect(0,0,640,340);
+  R.font='13px system-ui';R.fillStyle='#8fc4da';R.strokeStyle='#245b73';R.lineWidth=1;
+  for(let i=1;i<=4;i++){
+    R.beginPath();R.arc(320,325,i*75,Math.PI,2*Math.PI);R.stroke();
+    R.fillText(max()*i/4+'',322,321-i*75);
+  }
+  for(let a=0;a<=180;a+=30)line(R,[320,325],pt(a,300),'#245b73',1);
+  line(R,[320,325],pt(angle,300),'#5fe0ff',3);
+  for(const a in hits){
+    const {d,t}=hits[a],age=(Date.now()-t)/8000;
+    if(age>=1){delete hits[a];continue}
+    if(d>max())continue;
+    R.globalAlpha=1-age;R.fillStyle=d<=25?'#ff5c4d':'#ffd27a';
+    R.beginPath();R.arc(...pt(+a,d/max()*300),7,0,7);R.fill();
+  }
+  R.globalAlpha=1;
+  G.clearRect(0,0,640,160);
+  const y=d=>150-Math.min(d,max())/max()*140;
+  line(G,[0,y(25)],[640,y(25)],'#ff5c4d',1);
+  G.strokeStyle='#5fe0ff';G.lineWidth=2;G.beginPath();
+  hist.forEach((d,i)=>G.lineTo(i*640/99,y(d)));G.stroke();
+  G.fillStyle='#8fc4da';G.font='13px system-ui';G.fillText(max()+'',2,12);G.fillText('25',2,y(25)-3);
+  requestAnimationFrame(draw);
+}
+
+const ftdi=(request,value)=>dev.controlTransferOut({requestType:'vendor',recipient:'device',request,value,index:0});
+
+$('con').onclick=async()=>{
+  if(!navigator.usb)return say('Open this page in Chrome over an https:// link.');
+  try{
+    clearInterval(timer);
+    dev=await navigator.usb.requestDevice({filters:[{vendorId:0x0403}]});
+    await dev.open();
+    if(!dev.configuration)await dev.selectConfiguration(1);
+    await dev.claimInterface(0);
+    await ftdi(0,0);       // reset
+    await ftdi(3,0x4138);  // 9600 baud
+    await ftdi(4,8);       // 8N1
+    await ftdi(2,0);       // no flow control
+    hits={};hist=[];say('Connected.');
+    while(dev.opened){
+      const r=await dev.transferIn(1,64);
+      // the first 2 bytes of each FTDI packet are status, not data
+      for(let i=2;i<r.data.byteLength;i++)buf+=String.fromCharCode(r.data.getUint8(i));
+      const lines=buf.split('\n');buf=lines.pop();lines.forEach(handle);
+    }
+  }catch(e){say('Not connected: '+e.message+' Replug the cable and try again.')}
+};
+
+document.querySelectorAll('[data-c]').forEach(b=>b.onclick=async()=>{
+  if(!dev||!dev.opened)return say('Connect the Arduino first.');
+  try{await dev.transferOut(2,new TextEncoder().encode(b.dataset.c))}catch(e){say('Command failed: '+e.message)}
+});
+
+$('demo').onclick=()=>{
+  clearInterval(timer);let a=15,s=2;say('Demo data, not from your sensor.');
+  timer=setInterval(()=>{
+    const d=a>50&&a<70?20:a>110&&a<135?60:400;
+    handle('Angle: '+a+' deg | Distance: '+(d<400?d+' cm':'Clear'));
+    a+=s;if(a>=165||a<=15)s=-s;
+  },70);
+};
+draw();
+</script></body></html>
